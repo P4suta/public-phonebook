@@ -204,40 +204,55 @@ async function datasetVersion(
   };
 }
 
-export async function deployedDatasetVersions(
+type DeploymentPage = v.InferOutput<typeof DeploymentListSchema>["deployments"];
+
+async function deploymentPage(
   environment: RemoteEnvironment,
-  run: CloudflareRunner = cloudflare,
+  page: number,
+  run: CloudflareRunner,
+): Promise<DeploymentPage> {
+  return v.parse(
+    DeploymentListSchema,
+    await run([
+      "workers",
+      "deployments",
+      "list",
+      "--worker",
+      environments[environment].worker,
+      "--per-page",
+      String(deploymentPageSize),
+      "--page",
+      String(page),
+    ]),
+  ).deployments;
+}
+
+async function activeDatasetDeployment(
+  environment: RemoteEnvironment,
+  run: CloudflareRunner,
 ): Promise<{
   readonly current: DatasetVersion;
-  readonly previous: DatasetVersion | null;
-  readonly candidate: DatasetVersion | null;
+  readonly candidateVersionId: string | null;
+  readonly deployments: DeploymentPage;
 }> {
-  async function list(
-    page: number,
-  ): Promise<v.InferOutput<typeof DeploymentListSchema>["deployments"]> {
-    return v.parse(
-      DeploymentListSchema,
-      await run([
-        "workers",
-        "deployments",
-        "list",
-        "--worker",
-        environments[environment].worker,
-        "--per-page",
-        String(deploymentPageSize),
-        "--page",
-        String(page),
-      ]),
-    ).deployments;
-  }
-  let deployments = await list(1);
+  const deployments = await deploymentPage(environment, 1, run);
   const [latest] = deployments;
   if (!latest) throw new Error("The Worker has no active deployment");
   const active = deploymentTraffic(latest.versions);
-  const current = await datasetVersion(environment, active.current, run);
-  const candidate = active.candidate
-    ? await datasetVersion(environment, active.candidate, run)
-    : null;
+  return {
+    current: await datasetVersion(environment, active.current, run),
+    candidateVersionId: active.candidate,
+    deployments,
+  };
+}
+
+async function precedingDatasetVersion(
+  environment: RemoteEnvironment,
+  current: DatasetVersion,
+  firstPage: DeploymentPage,
+  run: CloudflareRunner,
+): Promise<DatasetVersion | null> {
+  let deployments = firstPage;
   const seen = new Set([current.versionId]);
   for (let page = 1; ; page += 1) {
     for (const deployment of deployments) {
@@ -251,13 +266,33 @@ export async function deployedDatasetVersions(
         serving.version_id,
         run,
       );
-      if (!sameDataset(current, previous))
-        return { current, previous, candidate };
+      if (!sameDataset(current, previous)) return previous;
     }
-    if (deployments.length < deploymentPageSize)
-      return { current, previous: null, candidate };
-    deployments = await list(page + 1);
+    if (deployments.length < deploymentPageSize) return null;
+    deployments = await deploymentPage(environment, page + 1, run);
   }
+}
+
+export async function deployedDatasetVersions(
+  environment: RemoteEnvironment,
+  run: CloudflareRunner = cloudflare,
+): Promise<{
+  readonly current: DatasetVersion;
+  readonly previous: DatasetVersion | null;
+  readonly candidate: DatasetVersion | null;
+}> {
+  const { current, candidateVersionId, deployments } =
+    await activeDatasetDeployment(environment, run);
+  const previous = await precedingDatasetVersion(
+    environment,
+    current,
+    deployments,
+    run,
+  );
+  const candidate = candidateVersionId
+    ? await datasetVersion(environment, candidateVersionId, run)
+    : null;
+  return { current, previous, candidate };
 }
 
 export async function requireRecoveryVersion(
@@ -270,11 +305,18 @@ export async function requireRecoveryVersion(
     v.parse(VersionIdSchema, versionId),
     run,
   );
-  const { current, previous } = await deployedDatasetVersions(environment, run);
-  if (
-    !sameDataset(current, requested) &&
-    !(previous && sameDataset(previous, requested))
-  )
+  const { current, deployments } = await activeDatasetDeployment(
+    environment,
+    run,
+  );
+  if (sameDataset(current, requested)) return requested;
+  const previous = await precedingDatasetVersion(
+    environment,
+    current,
+    deployments,
+    run,
+  );
+  if (!previous || !sameDataset(previous, requested))
     throw new Error(
       "Recovery requires the current or preceding dataset bindings",
     );

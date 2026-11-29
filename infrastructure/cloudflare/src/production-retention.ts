@@ -254,12 +254,7 @@ export async function inspectProductionRetention(
   }
 
   const pending = new Set(selected);
-  if (
-    preparing &&
-    preparing !== current.digest &&
-    preparing !== previous.digest
-  )
-    pending.add(preparing);
+  if (preparing && preparing !== current.digest) pending.add(preparing);
   for (const digest of pending) {
     const manifest = protectBundle(digest);
     const key = manifestObjectKey(manifest.snapshot, digest);

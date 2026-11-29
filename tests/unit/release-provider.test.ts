@@ -193,4 +193,18 @@ describe("dataset recovery window", () => {
         requireRecoveryVersion("production", versionId, run),
       ).rejects.toThrow("current or preceding dataset bindings");
   });
+
+  it("admits current bindings even when an older version record has expired", async () => {
+    const withExpiredVersion: CloudflareRunner = async (args) => {
+      if (args[1] === "versions" && args[3] === codeUpdate)
+        throw new Error("The older version expired");
+      return run(args);
+    };
+    await expect(
+      requireRecoveryVersion("production", current, withExpiredVersion),
+    ).resolves.toMatchObject({ versionId: current });
+    await expect(
+      requireRecoveryVersion("production", preceding, withExpiredVersion),
+    ).rejects.toThrow("The older version expired");
+  });
 });

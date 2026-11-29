@@ -70,18 +70,14 @@ export function databaseRetention(
 
 type DatabaseTarget = Pick<ReleaseTarget, "databaseId" | "databaseSha256">;
 
-function retainDatabases(
+export function retainDatabases(
   journals: readonly ReleaseJournal[],
   active: DatabaseTarget,
   rollback: DatabaseTarget | null,
   preparing: readonly string[] = [],
 ): readonly RetainedDatabase[] {
-  const pending = journals
-    .filter((journal) => !isTerminal(journal.phase))
-    .flatMap((journal) => [
-      journal.candidate,
-      ...(journal.previous ? [journal.previous] : []),
-    ]);
+  const preparingManifests = new Set(preparing);
+  const pending = new Set<string>();
   const targets = new Map<string, ReleaseTarget>();
   for (const journal of journals)
     for (const target of [
@@ -92,6 +88,11 @@ function retainDatabases(
       if (found && found.databaseSha256 !== target.databaseSha256)
         throw new Error("Conflicting retained database identities");
       targets.set(target.databaseId, target);
+      if (
+        !isTerminal(journal.phase) ||
+        preparingManifests.has(target.manifestSha256)
+      )
+        pending.add(target.databaseId);
     }
   const databases = new Map<string, DatabaseTarget>(targets);
   for (const target of [active, rollback]) {
@@ -105,9 +106,7 @@ function retainDatabases(
     const isActive = target.databaseId === active.databaseId;
     const isRollback = target.databaseId === rollback?.databaseId;
     const recorded = targets.get(target.databaseId);
-    const isPending =
-      pending.some((pending) => pending.databaseId === target.databaseId) ||
-      (recorded !== undefined && preparing.includes(recorded.manifestSha256));
+    const isPending = pending.has(target.databaseId);
     return {
       databaseId: target.databaseId,
       databaseSha256: target.databaseSha256,
