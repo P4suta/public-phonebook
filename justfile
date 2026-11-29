@@ -204,8 +204,8 @@ recover version:
 release-status:
     gh workflow run status.yml --ref main
 
-release-retention environment:
-    doppler run --project public-phonebook --config prd --only-secrets CLOUDFLARE_ACCOUNT_ID --only-secrets R2_ACCESS_KEY_ID --only-secrets R2_SECRET_ACCESS_KEY --no-fallback -- node infrastructure/cloudflare/src/release-retention.ts {{ quote(environment) }}
+release-retention environment pending="":
+    doppler run --project public-phonebook --config ci_release_candidate --only-secrets CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID,R2_ACCESS_KEY_ID,R2_SECRET_ACCESS_KEY --no-fallback -- node infrastructure/cloudflare/src/release-retention.ts {{ quote(environment) }} {{ if pending == "" { "" } else { "--pending " + quote(pending) } }}
 
 [positional-arguments]
 monitors *flags:

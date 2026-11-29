@@ -7,6 +7,7 @@ import type {
 } from "@public-phonebook/cloudflare/release-lifecycle";
 import type { RemoteEnvironment } from "@public-phonebook/cloudflare/release-store";
 import { environments } from "@public-phonebook/directory/environment";
+import { DigestSchema } from "@public-phonebook/directory/models";
 import * as v from "valibot";
 import { command } from "../../../tools/process.ts";
 import {
@@ -17,6 +18,8 @@ import {
 
 const fullTraffic = 100;
 const noTraffic = 0;
+const deploymentPageSize = 100;
+const VersionIdSchema = v.pipe(v.string(), v.uuid());
 export type CloudflareRunner = (args: readonly string[]) => Promise<unknown>;
 export type CloudflareUploader = (args: readonly string[]) => Promise<void>;
 export type { DeployedVersions } from "@public-phonebook/cloudflare/release-lifecycle";
@@ -160,6 +163,188 @@ export async function activeVersion(
   run: CloudflareRunner = cloudflare,
 ): Promise<ActiveVersion> {
   return (await deployedVersions(environment, run)).current;
+}
+
+export interface DatasetVersion extends ActiveVersion {
+  readonly databaseId: string;
+  readonly manifestSha256: string | null;
+}
+
+function sameDataset(first: DatasetVersion, second: DatasetVersion): boolean {
+  return (
+    first.databaseId === second.databaseId &&
+    first.manifestSha256 === second.manifestSha256
+  );
+}
+
+async function datasetVersion(
+  environment: RemoteEnvironment,
+  versionId: string,
+  run: CloudflareRunner,
+): Promise<DatasetVersion> {
+  const version = await workerVersion(environment, versionId, run);
+  const database = version.bindings.find((binding) => binding.name === "DB");
+  const bucket = version.bindings.find(
+    (binding) => binding.name === "DATASETS",
+  );
+  const manifest = version.bindings.find(
+    (binding) => binding.name === "DATASET_MANIFEST_SHA256",
+  );
+  if (
+    version.id !== versionId ||
+    bucket?.bucket_name !== environments[environment].bucket
+  )
+    throw new Error(
+      `Worker version ${versionId} has mismatched archive bindings`,
+    );
+  return {
+    ...identity(version),
+    databaseId: v.parse(VersionIdSchema, database?.database_id ?? database?.id),
+    manifestSha256: manifest ? v.parse(DigestSchema, manifest.text) : null,
+  };
+}
+
+type DeploymentPage = v.InferOutput<typeof DeploymentListSchema>["deployments"];
+
+async function deploymentPage(
+  environment: RemoteEnvironment,
+  page: number,
+  run: CloudflareRunner,
+): Promise<DeploymentPage> {
+  return v.parse(
+    DeploymentListSchema,
+    await run([
+      "workers",
+      "deployments",
+      "list",
+      "--worker",
+      environments[environment].worker,
+      "--per-page",
+      String(deploymentPageSize),
+      "--page",
+      String(page),
+    ]),
+  ).deployments;
+}
+
+async function activeDatasetDeployment(
+  environment: RemoteEnvironment,
+  run: CloudflareRunner,
+): Promise<{
+  readonly current: DatasetVersion;
+  readonly candidateVersionId: string | null;
+  readonly deployments: DeploymentPage;
+}> {
+  const deployments = await deploymentPage(environment, 1, run);
+  const [latest] = deployments;
+  if (!latest) throw new Error("The Worker has no active deployment");
+  const active = deploymentTraffic(latest.versions);
+  return {
+    current: await datasetVersion(environment, active.current, run),
+    candidateVersionId: active.candidate,
+    deployments,
+  };
+}
+
+async function precedingDatasetVersion(
+  environment: RemoteEnvironment,
+  current: DatasetVersion,
+  firstPage: DeploymentPage,
+  run: CloudflareRunner,
+): Promise<DatasetVersion | null> {
+  let deployments = firstPage;
+  const seen = new Set([current.versionId]);
+  for (let page = 1; ; page += 1) {
+    for (const deployment of deployments) {
+      const serving = deployment.versions.find(
+        ({ percentage }) => percentage === fullTraffic,
+      );
+      if (!serving || seen.has(serving.version_id)) continue;
+      seen.add(serving.version_id);
+      const previous = await datasetVersion(
+        environment,
+        serving.version_id,
+        run,
+      );
+      if (!sameDataset(current, previous)) return previous;
+    }
+    if (deployments.length < deploymentPageSize) return null;
+    deployments = await deploymentPage(environment, page + 1, run);
+  }
+}
+
+export async function deployedDatasetVersions(
+  environment: RemoteEnvironment,
+  run: CloudflareRunner = cloudflare,
+): Promise<{
+  readonly current: DatasetVersion;
+  readonly previous: DatasetVersion | null;
+  readonly candidate: DatasetVersion | null;
+}> {
+  const { current, candidateVersionId, deployments } =
+    await activeDatasetDeployment(environment, run);
+  const previous = await precedingDatasetVersion(
+    environment,
+    current,
+    deployments,
+    run,
+  );
+  const candidate = candidateVersionId
+    ? await datasetVersion(environment, candidateVersionId, run)
+    : null;
+  return { current, previous, candidate };
+}
+
+export async function requireRecoveryVersion(
+  environment: RemoteEnvironment,
+  versionId: string,
+  run: CloudflareRunner = cloudflare,
+): Promise<DatasetVersion> {
+  const requested = await datasetVersion(
+    environment,
+    v.parse(VersionIdSchema, versionId),
+    run,
+  );
+  const { current, deployments } = await activeDatasetDeployment(
+    environment,
+    run,
+  );
+  if (sameDataset(current, requested)) return requested;
+  const previous = await precedingDatasetVersion(
+    environment,
+    current,
+    deployments,
+    run,
+  );
+  if (!previous || !sameDataset(previous, requested))
+    throw new Error(
+      "Recovery requires the current or preceding dataset bindings",
+    );
+  return requested;
+}
+
+const DatasetCatalogResultSchema = v.tuple([
+  v.object({
+    success: v.literal(true),
+    results: v.tuple([v.object({ snapshot: DigestSchema })]),
+  }),
+]);
+
+export async function databaseSnapshot(
+  databaseId: string,
+  run: CloudflareRunner = cloudflare,
+): Promise<string> {
+  const [{ results }] = v.parse(
+    DatasetCatalogResultSchema,
+    await run([
+      "d1",
+      "query",
+      databaseId,
+      "--sql",
+      "SELECT json_extract(payload, '$.snapshot') AS snapshot FROM metadata WHERE key = 'catalog'",
+    ]),
+  );
+  return results[0].snapshot;
 }
 
 export async function liveWorkerSettings(

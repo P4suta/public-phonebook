@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isArchiveKey } from "@public-phonebook/cloudflare/archive-retention";
 import {
   environments,
   releaseControl,
@@ -19,6 +20,7 @@ import {
 import { httpStatus } from "@public-phonebook/directory/http-status";
 import { DigestSchema } from "@public-phonebook/directory/models";
 import { AwsClient } from "aws4fetch";
+import { load } from "cheerio";
 import * as v from "valibot";
 
 export type RemoteEnvironment = "production";
@@ -56,6 +58,16 @@ export interface ControlStore {
     body: ObjectBody,
     condition: WriteCondition,
   ): Promise<WriteResult>;
+}
+
+export interface ListedObject {
+  readonly key: string;
+  readonly bytes: number;
+}
+
+export interface R2ControlStore extends ControlStore {
+  list(): Promise<readonly ListedObject[]>;
+  delete(key: string): Promise<void>;
 }
 
 export const preconditionFailed = 412;
@@ -149,6 +161,8 @@ export const controlKeys = {
     `journals/${environment}/history/${String(v.parse(SequenceSchema, sequence)).padStart(historyWidth, "0")}.json`,
   lease: (environment: RemoteEnvironment): string =>
     `leases/${environment}.json`,
+  preparation: (environment: RemoteEnvironment): string =>
+    `preparations/${environment}.json`,
   evidence: (scope: string, sha256: string): string =>
     checkedKey(`evidence/${scope}/${v.parse(DigestSchema, sha256)}.json`),
   databaseEvidence: (importSha256: string, databaseId: string): string =>
@@ -159,7 +173,11 @@ export const controlKeys = {
 
 export function writePolicy(key: string): WritePolicy {
   checkedKey(key);
-  if (/^journals\/[a-z]+\/head\.json$/u.test(key) || key.startsWith("leases/"))
+  if (
+    /^journals\/[a-z]+\/head\.json$/u.test(key) ||
+    key.startsWith("leases/") ||
+    key === controlKeys.preparation("production")
+  )
     return "conditional";
   if (key.startsWith("journals/") || key.startsWith("evidence/"))
     return "append-only";
@@ -390,7 +408,41 @@ async function errorCode(response: Response): Promise<string> {
   );
 }
 
-export function r2ControlStore(options: R2StoreOptions): ControlStore {
+function listPage(
+  xml: string,
+  bucket: string,
+): {
+  readonly objects: readonly ListedObject[];
+  readonly next: string | null;
+} {
+  const $ = load(xml, { xml: true });
+  const result = $("ListBucketResult");
+  const truncated = result.children("IsTruncated").text();
+  const continuation = result.children("NextContinuationToken").text();
+  const count = result.children("KeyCount").text();
+  const objects = result
+    .children("Contents")
+    .map((_, node) => {
+      const key = $(node).children("Key").text();
+      const size = $(node).children("Size").text();
+      const bytes = Number(size);
+      if (!key || !/^\d+$/u.test(size) || !Number.isSafeInteger(bytes))
+        throw new Error(`Invalid object in R2 listing for ${bucket}`);
+      return { key, bytes };
+    })
+    .get();
+  if (
+    result.length !== 1 ||
+    result.children("Name").text() !== bucket ||
+    count !== String(objects.length) ||
+    (truncated !== "false" && truncated !== "true") ||
+    (truncated === "true") !== Boolean(continuation)
+  )
+    throw new Error(`Incomplete R2 listing for ${bucket}`);
+  return { objects, next: continuation || null };
+}
+
+export function r2ControlStore(options: R2StoreOptions): R2ControlStore {
   if (!allowedBuckets().has(options.bucket))
     throw new Error("The control store refuses an unlisted bucket");
   const layout: KeyLayout =
@@ -418,13 +470,13 @@ export function r2ControlStore(options: R2StoreOptions): ControlStore {
     ).toString();
   }
   async function request(
-    key: string,
+    target: string,
     init: () => Promise<RequestInit>,
   ): Promise<{ response: Response; attempt: number }> {
     for (let attempt = 1; ; attempt += 1) {
       let response: Response | null = null;
       try {
-        response = await send(await client.sign(url(key), await init()));
+        response = await send(await client.sign(target, await init()));
       } catch (error) {
         if (attempt >= maximumAttempts) throw error;
       }
@@ -439,7 +491,9 @@ export function r2ControlStore(options: R2StoreOptions): ControlStore {
     }
   }
   async function read(key: string): Promise<ReadResult> {
-    const { response } = await request(key, async () => ({ method: "GET" }));
+    const { response } = await request(url(key), async () => ({
+      method: "GET",
+    }));
     const observedAt = serverTime(response);
     if (response.status === httpStatus.notFound) {
       await response.body?.cancel();
@@ -462,8 +516,59 @@ export function r2ControlStore(options: R2StoreOptions): ControlStore {
   }
   return {
     read,
+    async list() {
+      const target = new URL(`/${options.bucket}`, options.endpoint);
+      target.searchParams.set("list-type", "2");
+      const objects = new Map<string, ListedObject>();
+      const cursors = new Set<string>();
+      for (;;) {
+        const { response } = await request(target.href, async () => ({
+          method: "GET",
+        }));
+        if (!response.ok)
+          throw new ControlStoreFailure(
+            "list",
+            options.bucket,
+            response.status,
+            await errorCode(response),
+          );
+        const { objects: page, next } = listPage(
+          await response.text(),
+          options.bucket,
+        );
+        for (const object of page) {
+          if (objects.has(object.key))
+            throw new Error(`Duplicate key in R2 listing: ${object.key}`);
+          objects.set(object.key, object);
+        }
+        if (next === null) return [...objects.values()];
+        if (cursors.has(next)) throw new Error("R2 repeated a listing cursor");
+        cursors.add(next);
+        target.searchParams.set("continuation-token", next);
+      }
+    },
+    async delete(key) {
+      const deletable =
+        layout === "control"
+          ? /^blobs\/sha256\/[a-f0-9]{64}$/u.test(key)
+          : isArchiveKey(key);
+      if (!deletable) throw new Error(`Unsupported deletion key: ${key}`);
+      const { response } = await request(url(key), async () => ({
+        method: "DELETE",
+      }));
+      if (response.status !== httpStatus.notFound && !response.ok)
+        throw new ControlStoreFailure(
+          "delete",
+          key,
+          response.status,
+          await errorCode(response),
+        );
+      await response.body?.cancel();
+    },
     async head(key) {
-      const { response } = await request(key, async () => ({ method: "HEAD" }));
+      const { response } = await request(url(key), async () => ({
+        method: "HEAD",
+      }));
       if (response.status === httpStatus.notFound) return null;
       if (!response.ok)
         throw new ControlStoreFailure("head", key, response.status, "Head");
@@ -473,7 +578,9 @@ export function r2ControlStore(options: R2StoreOptions): ControlStore {
       };
     },
     async download(key, destination) {
-      const { response } = await request(key, async () => ({ method: "GET" }));
+      const { response } = await request(url(key), async () => ({
+        method: "GET",
+      }));
       if (response.status === httpStatus.notFound) {
         await response.body?.cancel();
         return null;
@@ -514,7 +621,7 @@ export function r2ControlStore(options: R2StoreOptions): ControlStore {
         body instanceof Uint8Array
           ? sha256Hex(body)
           : v.parse(DigestSchema, body.sha256);
-      const { response, attempt } = await request(key, async () => {
+      const { response, attempt } = await request(url(key), async () => {
         if (!(body instanceof Uint8Array)) {
           const file = await stat(body.path);
           if (file.size !== body.bytes)
@@ -581,7 +688,7 @@ async function committedObject(
 export function controlStoreFromEnvironment(
   bucket: string = releaseControl.bucket,
   variables: NodeJS.ProcessEnv = process.env,
-): ControlStore {
+): R2ControlStore {
   const account = v.safeParse(
     accountSchema,
     variables[controlCredentialVariables.account],

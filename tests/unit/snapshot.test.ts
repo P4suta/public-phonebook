@@ -762,7 +762,7 @@ it("publishes a verified delta from an earlier prepared bundle", async () => {
   }
 });
 
-it("writes a delta from every shipped and recently published base and reports an oversize shipped one", async () => {
+it("writes deltas from shipped and production bases and reports an oversize shipped one", async () => {
   const root = await mkdtemp(join(tmpdir(), "phonebook-delta-retention-"));
   try {
     const store = fileControlStore(join(root, "store"));
@@ -786,21 +786,19 @@ it("writes a delta from every shipped and recently published base and reports an
       "shipped-3",
       deltaContacts("2026-10-30T00:00:00Z", "病院"),
     );
-    const firstPublished = await stored("published-1", earlier.slice(3));
-    const secondPublished = await stored("published-2", earlier.slice(4));
+    const superseded = await stored("superseded", earlier.slice(3));
+    const production = await stored("production", earlier.slice(4));
     const shipped = {
       datasets: [firstShipped, secondShipped, oversizeShipped].map(
         (dataset, index) => ({ ...dataset, firstAppVersion: `1.${index}` }),
       ),
     };
     const bases = join(root, "bases");
-    const plan = await fetchDeltaBases(
-      store,
-      shipped,
-      [firstPublished, secondPublished],
-      bases,
+    const plan = await fetchDeltaBases(store, shipped, production, bases);
+    expect(plan).toHaveLength(4);
+    expect(plan.map(({ snapshot }) => snapshot)).not.toContain(
+      superseded.snapshot,
     );
-    expect(plan).toHaveLength(5);
 
     const targetContacts = deltaContacts("2026-11-30T00:00:00Z", "図書館").map(
       (contact, index) =>
@@ -813,7 +811,7 @@ it("writes a delta from every shipped and recently published base and reports an
       await deltaBaseDirectories(bases),
     );
     expect(target.deltas.map((delta) => delta.base)).toEqual(
-      [firstShipped, secondShipped, firstPublished, secondPublished]
+      [firstShipped, secondShipped, production]
         .map((dataset) => dataset.snapshot)
         .toSorted(),
     );

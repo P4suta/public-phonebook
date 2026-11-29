@@ -5,6 +5,7 @@ import type {
 import {
   databaseRetention,
   latestPerRelease,
+  retainDatabases,
 } from "@public-phonebook/cloudflare/release-retention";
 import { describe, expect, it } from "vitest";
 
@@ -142,5 +143,25 @@ describe("publication retention", () => {
         (resource) => resource.databaseId === "baseline",
       )?.retireable,
     ).toBe(false);
+  });
+
+  it("keeps a database when preparation selects any manifest that references it", () => {
+    const selected = target("selected");
+    const later = { ...selected, manifestSha256: "later" };
+    const journals: ReleaseJournal[] = [
+      { phase: "verified", candidate: selected, previous: null },
+      { phase: "verified", candidate: later, previous: null },
+    ];
+    const active = target("active");
+    expect(
+      retainDatabases(journals, active, null, [selected.manifestSha256]).find(
+        ({ databaseId }) => databaseId === selected.databaseId,
+      ),
+    ).toMatchObject({ pending: true, retireable: false });
+    expect(
+      retainDatabases(journals, active, null).find(
+        ({ databaseId }) => databaseId === selected.databaseId,
+      ),
+    ).toMatchObject({ pending: false, retireable: true });
   });
 });
