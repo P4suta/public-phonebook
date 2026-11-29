@@ -9,11 +9,7 @@ import {
   sha256Hex,
   writeOnce,
 } from "@public-phonebook/cloudflare/control-store";
-import type { ReleaseJournal } from "@public-phonebook/cloudflare/release-lifecycle";
-import {
-  encodeRecord,
-  releaseHistory,
-} from "@public-phonebook/cloudflare/release-store";
+import { encodeRecord } from "@public-phonebook/cloudflare/release-store";
 import { storeDataset } from "@public-phonebook/cloudflare/remote-data";
 import {
   ArtifactSchema,
@@ -39,7 +35,6 @@ import {
   type ShippedSnapshots,
 } from "@public-phonebook/data/shipped-snapshots";
 import { fileDigest } from "@public-phonebook/data/snapshot";
-import { maximumPublishedDeltaBases } from "@public-phonebook/directory/dataset-storage";
 import { directoryArchiveFile } from "@public-phonebook/directory/directory-archive";
 import { DigestSchema } from "@public-phonebook/directory/models";
 import * as v from "valibot";
@@ -153,20 +148,6 @@ export {
   shippedSnapshotsFile,
 } from "@public-phonebook/data/shipped-snapshots";
 
-/** Keeps verified history and the current committed binding as delta bases. */
-export function publishedDatasets(
-  journals: readonly ReleaseJournal[],
-  current: DeltaBaseCandidate,
-): readonly DeltaBaseCandidate[] {
-  const historical = journals
-    .filter((journal) => journal.phase === "verified")
-    .map(({ candidate }) => ({
-      manifestSha256: candidate.manifestSha256,
-      snapshot: candidate.snapshot,
-    }));
-  return [...historical, current];
-}
-
 interface ListedBase {
   readonly manifest: Uint8Array;
   readonly archive: { readonly sha256: string; readonly bytes: number } | null;
@@ -204,68 +185,40 @@ async function listedBase(
 }
 
 /**
- * Fetches the ready manifest and `directory.tsv.br` of every planned delta base into its own directory under `directory`, and no database.
- * Every shipped base must list an archive, while a published dataset without one can't be a base and is skipped.
- * It writes nothing to the control store, so any base that it can't fetch or verify stops the job before the store step writes.
+ * Fetches the manifests and native archives needed for shipped and production delta bases.
  */
 export async function fetchDeltaBases(
   store: ControlStore,
   shipped: ShippedSnapshots,
-  published: readonly DeltaBaseCandidate[],
+  current: DeltaBaseCandidate,
   directory: string,
 ): Promise<readonly PlannedDeltaBase[]> {
-  const listed = new Map<string, ListedBase>();
-  for (const base of shipped.datasets) {
+  const plan = deltaBasePlan(shipped.datasets, [current]);
+  const listed = [];
+  for (const base of plan) {
     const entry = await listedBase(store, base);
     if (!entry.archive)
       throw new Error(
-        `A shipped dataset lists no ${directoryArchiveFile}: ${base.manifestSha256}`,
+        `A delta base lists no ${directoryArchiveFile}: ${base.manifestSha256}`,
       );
-    listed.set(base.manifestSha256, entry);
+    listed.push({ base, manifest: entry.manifest, archive: entry.archive });
   }
-  const archived: DeltaBaseCandidate[] = [];
-  const ranked = new Set<string>();
-  for (const base of published.toReversed()) {
-    if (ranked.size >= maximumPublishedDeltaBases) break;
-    if (ranked.has(base.snapshot)) continue;
-    const entry =
-      listed.get(base.manifestSha256) ?? (await listedBase(store, base));
-    if (!entry.archive) {
-      console.info(
-        JSON.stringify({
-          operation: "collection.delta-base",
-          manifestSha256: base.manifestSha256,
-          snapshot: base.snapshot,
-          result: "skipped",
-          reason: "no-archive",
-        }),
-      );
-      continue;
-    }
-    listed.set(base.manifestSha256, entry);
-    archived.push(base);
-    ranked.add(base.snapshot);
-  }
-  const plan = deltaBasePlan(shipped.datasets, archived.toReversed());
   await mkdir(directory, { recursive: true });
-  for (const base of plan) {
-    const entry = listed.get(base.manifestSha256);
-    if (!entry?.archive)
-      throw new Error(`A planned delta base wasn't listed: ${base.snapshot}`);
+  for (const { base, manifest, archive } of listed) {
     const bundle = join(directory, base.manifestSha256);
     await mkdir(bundle);
-    await writeFile(join(bundle, manifestFile), entry.manifest, {
+    await writeFile(join(bundle, manifestFile), manifest, {
       flag: "wx",
     });
     const path = join(bundle, directoryArchiveFile);
     const fetched = await store.download(
-      controlKeys.blob(entry.archive.sha256),
+      controlKeys.blob(archive.sha256),
       path,
     );
     if (
       !fetched ||
-      fetched.bytes !== entry.archive.bytes ||
-      (await fileDigest(path)) !== entry.archive.sha256
+      fetched.bytes !== archive.bytes ||
+      (await fileDigest(path)) !== archive.sha256
     ) {
       await rm(path, { force: true });
       throw new Error(
@@ -278,7 +231,7 @@ export async function fetchDeltaBases(
         origin: base.origin,
         manifestSha256: base.manifestSha256,
         snapshot: base.snapshot,
-        archiveBytes: entry.archive.bytes,
+        archiveBytes: archive.bytes,
         result: "fetched",
       }),
     );
@@ -507,10 +460,7 @@ async function main(args: readonly string[]): Promise<void> {
     const plan = await fetchDeltaBases(
       store,
       await readShippedSnapshots(),
-      publishedDatasets(
-        await releaseHistory(store, "production"),
-        productionDataset,
-      ),
+      productionDataset,
       command.directory,
     );
     console.info(

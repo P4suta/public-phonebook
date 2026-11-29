@@ -122,7 +122,7 @@ const RetainedFileSchema = v.object({
   sha256: DigestSchema,
   bytes: v.pipe(v.number(), v.integer(), v.minValue(0)),
 });
-const RetainedManifestSchema = v.object({
+export const RetainedManifestSchema = v.object({
   snapshot: DigestSchema,
   databaseSha256: DigestSchema,
   files: v.array(RetainedFileSchema),
@@ -130,6 +130,7 @@ const RetainedManifestSchema = v.object({
   searchRanking: v.optional(RetainedFileSchema),
   deltas: v.optional(v.array(RetainedFileSchema), []),
 });
+export type RetainedManifest = v.InferOutput<typeof RetainedManifestSchema>;
 const ProductionManifestSchema = v.pipe(
   RetainedManifestSchema,
   v.check(
@@ -145,14 +146,36 @@ const ProductionManifestSchema = v.pipe(
 );
 type RetainedFile = v.InferOutput<typeof RetainedFileSchema>;
 
-function datasetFiles(
-  manifest: v.InferOutput<typeof RetainedManifestSchema>,
+export function datasetFiles(
+  manifest: RetainedManifest,
 ): readonly RetainedFile[] {
   return [
     ...manifest.files,
     ...(manifest.searchIndex ? [manifest.searchIndex] : []),
     ...manifest.deltas,
   ];
+}
+
+export async function pendingDataset(
+  store: ControlStore,
+): Promise<string | null> {
+  const object = await readObject(store, controlKeys.preparation("production"));
+  return object
+    ? v.parse(DigestSchema, JSON.parse(new TextDecoder().decode(object.body)))
+    : null;
+}
+
+async function selectDataset(
+  store: ControlStore,
+  manifestSha256: string,
+): Promise<void> {
+  const key = controlKeys.preparation("production");
+  const selected = await store.head(key);
+  await store.write(
+    key,
+    encodeRecord(v.parse(DigestSchema, manifestSha256)),
+    selected ? { kind: "replace", etag: selected.etag } : { kind: "create" },
+  );
 }
 
 async function bundleFiles(bundle: string): Promise<readonly RetainedFile[]> {
@@ -470,6 +493,9 @@ async function prepare(
     const manifestSha256 = await fileDigest(
       join(bundle, "manifest.ready.json"),
     );
+    const control = controlStoreFromEnvironment();
+    lease.assertHeld();
+    await selectDataset(control, manifestSha256);
     const target = environments[environment];
     const identity = importIdentity(manifest.databaseSha256);
     const databaseName = databaseResourceName(
@@ -505,7 +531,6 @@ async function prepare(
           "disabled",
         ]),
       );
-    const control = controlStoreFromEnvironment();
     const facts = await databaseFacts(
       control,
       environment,

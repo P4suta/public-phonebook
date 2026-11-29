@@ -83,10 +83,44 @@ mise x -- just recover WORKER_VERSION_UUID
 ```
 
 The workflow reads the requested version before production approval.
+The restore job rechecks that the version binds the current or preceding dataset after acquiring the production concurrency group.
+The preceding dataset comes from the last distinct D1 and manifest bindings to serve 100 percent of production traffic.
 It restores the existing version with the official deployment API and checks the public catalog.
 It neither rebuilds the website nor reverses database writes.
 Restoration requires a retained version with compatible bindings under Cloudflare's [rollback limits](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/).
 The same production concurrency group serializes deployment and restoration.
+
+## Retire unused dataset archives
+
+After a successful website deployment, run the read-only inventory from `main`.
+Supply the next manifest digest if you chose a dataset before starting its preparation workflow.
+Preparation records its selection before uploading public files.
+
+```sh
+mise x -- just release-retention production
+mise x -- just release-retention production PENDING_MANIFEST_SHA256
+```
+
+Review the `archives`, `removableBytes`, and `approvedKeys` fields in the report.
+Record the successful release run ID and use the compact `approvedKeys` JSON array from the reviewed report.
+Dispatch the retention workflow with the same pending manifest input when you supplied one for the report.
+
+```sh
+gh workflow run retention.yml --ref main -f release_run=RUN_ID -f approved_keys="$APPROVED_KEYS"
+```
+
+The workflow checks the live release and protects data referenced by the production pin, the preceding deployment, preparation, and shipped apps.
+It compares the remaining eligible keys with the approval and reports missing approved keys as complete on a retry.
+The job checks the public listings and downloads around deletion.
+After deletion it checks retired file URLs for 404 and reports both bucket sizes.
+Run the iOS and Android full archive and delta update contracts before and after applying retention.
+
+```sh
+mise x -- just ios-unit-test
+mise x -- apps/android/gradlew -p apps/android :data:testDebugUnitTest
+```
+
+See [native verification](verification.md) and [the retention decision](adr/keep-current-and-preceding-dataset-archives.md).
 
 ## Privacy and credentials
 

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -15,7 +15,6 @@ import {
   fetchBaseDatabase,
   fetchDeltaBases,
   parseCollectionStoreArguments,
-  publishedDatasets,
   readBasePin,
   readShippedSnapshots,
   requireIdenticalCollections,
@@ -30,7 +29,6 @@ import {
   fileControlStore,
   writeOnce,
 } from "@public-phonebook/cloudflare/control-store";
-import type { ReleaseJournal } from "@public-phonebook/cloudflare/release-lifecycle";
 import type { SourceArtifact } from "@public-phonebook/data/collection/artifacts";
 import {
   encodeCollectionReport,
@@ -503,56 +501,15 @@ describe("delta bases", () => {
       );
   }
 
-  function journal(
-    phase: ReleaseJournal["phase"],
-    base: (typeof bases)[keyof typeof bases],
-  ): ReleaseJournal {
-    const target = {
-      releaseId: randomUUID(),
-      versionId: randomUUID(),
-      sourceTree: null,
-      databaseSha256: "4".repeat(64),
-      databaseId: randomUUID(),
-      ...candidate(base),
-      artifactSha256: null,
-      manifestBinding: "snapshot",
-    } as const;
-    return { phase, candidate: target, previous: null };
-  }
-
-  it("keeps historical verified datasets and the current committed production pin", () => {
-    expect(
-      publishedDatasets(
-        [
-          journal("verified", bases.shipped),
-          journal("withdrawn", bases.unarchived),
-          journal("staged", bases.unarchived),
-          journal("verified", bases.published),
-        ],
-        candidate(bases.unarchived),
-      ),
-    ).toEqual([
-      candidate(bases.shipped),
-      candidate(bases.published),
-      candidate(bases.unarchived),
-    ]);
-    expect(publishedDatasets([], candidate(bases.published))).toEqual([
-      candidate(bases.published),
-    ]);
-  });
-
-  it("fetches each base's manifest and archive, skips a published dataset without an archive, and writes nothing to the store", async () => {
-    for (const base of Object.values(bases)) await storeBase(base);
+  it("fetches only shipped and current production archives without writing to the store", async () => {
+    await storeBase(bases.shipped);
+    await storeBase(bases.published);
     const before = await storedKeys();
     const directory = join(root, "delta-bases");
     const plan = await fetchDeltaBases(
       store,
       shippedList(),
-      [
-        candidate(bases.shipped),
-        candidate(bases.published),
-        candidate(bases.unarchived),
-      ],
+      candidate(bases.published),
       directory,
     );
     expect(plan).toEqual([
@@ -578,8 +535,14 @@ describe("delta bases", () => {
 
   it("refuses a missing, altered, or archive-less shipped base and a tampered archive before preparation", async () => {
     const directory = join(root, "delta-bases");
+    await storeBase(bases.published);
     await expect(
-      fetchDeltaBases(store, shippedList(), [], directory),
+      fetchDeltaBases(
+        store,
+        shippedList(),
+        candidate(bases.published),
+        directory,
+      ),
     ).rejects.toThrow("no manifest for delta base");
     await storeBase(bases.unarchived);
     await expect(
@@ -590,7 +553,7 @@ describe("delta bases", () => {
             { ...candidate(bases.unarchived), firstAppVersion: "1.0" },
           ],
         },
-        [],
+        candidate(bases.published),
         directory,
       ),
     ).rejects.toThrow("lists no directory.tsv.br");
@@ -606,7 +569,7 @@ describe("delta bases", () => {
             },
           ],
         },
-        [],
+        candidate(bases.published),
         directory,
       ),
     ).rejects.toThrow("names another snapshot");
@@ -622,7 +585,12 @@ describe("delta bases", () => {
       { kind: "create" },
     );
     await expect(
-      fetchDeltaBases(store, shippedList(), [], directory),
+      fetchDeltaBases(
+        store,
+        shippedList(),
+        candidate(bases.published),
+        directory,
+      ),
     ).rejects.toThrow("differs from its manifest");
   });
 

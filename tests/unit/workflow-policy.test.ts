@@ -226,7 +226,7 @@ jobs:
 ${job}`;
 }
 
-const dispatchedCredentialJob = `    environment: data
+const dispatchedCredentialJob = `    environment: credential-test
     permissions:
       contents: read
       id-token: write
@@ -246,7 +246,7 @@ it("admits an OIDC token only in an environment job of a workflow started by dis
       credentialWorkflow(
         "workflow_dispatch",
         `    environment:
-      name: data
+      name: credential-test
     permissions: write-all
     steps: []`,
       ),

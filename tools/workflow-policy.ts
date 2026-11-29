@@ -410,6 +410,7 @@ function gateViolations(
 }
 
 export const releaseEnvironments: readonly string[] = [
+  "data",
   "candidate",
   "release-candidate",
   "observe",
@@ -421,6 +422,7 @@ export const releaseEnvironments: readonly string[] = [
   "operations-apply",
 ];
 const publishingEnvironments: readonly string[] = [
+  "data",
   "release-candidate",
   "production",
   "testflight-signing",

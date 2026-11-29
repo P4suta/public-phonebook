@@ -64,10 +64,15 @@ jobs:
     runs-on: ubuntu-26.04
     environment: data
     timeout-minutes: 60
+    concurrency:
+      group: publication-production
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write # Exchanges the GitHub OIDC token for the Doppler ci_data config.
     steps:
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
@@ -95,7 +100,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ steps.doppler.outputs.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ steps.doppler.outputs.R2_SECRET_ACCESS_KEY }}
         run: node infrastructure/cloudflare/src/collection-store.ts base target/collection/base
-      - name: Fetch the delta bases of shipped and recently published datasets
+      - name: Fetch the delta bases of shipped apps and the production pin
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ steps.doppler.outputs.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ steps.doppler.outputs.R2_ACCESS_KEY_ID }}

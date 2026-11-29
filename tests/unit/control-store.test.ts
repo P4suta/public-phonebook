@@ -5,11 +5,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type ControlStore,
   ControlStoreConflict,
   controlKeys,
   controlStoreFromEnvironment,
   fileControlStore,
+  type R2ControlStore,
   r2ControlStore,
   writeOnce,
   writePolicy,
@@ -58,6 +58,7 @@ describe("control keys", () => {
         "write-once",
       [controlKeys.journalHead("production")]: "conditional",
       [controlKeys.lease("production")]: "conditional",
+      [controlKeys.preparation("production")]: "conditional",
       [controlKeys.journalHistory("production", 1)]: "append-only",
       [controlKeys.evidence("imported", digest)]: "append-only",
       [controlKeys.databaseEvidence(digest, databaseId)]: "append-only",
@@ -238,7 +239,7 @@ async function fakeR2(
   };
 }
 
-function r2(endpoint: URL): ControlStore {
+function r2(endpoint: URL): R2ControlStore {
   return r2ControlStore({
     endpoint,
     bucket: "dial-control",
@@ -249,6 +250,56 @@ function r2(endpoint: URL): ControlStore {
 }
 
 describe("R2 control store", () => {
+  it("follows an R2 continuation token and refuses to delete control records", async () => {
+    const blob = controlKeys.blob(digest);
+    const server = await fakeR2((request) => {
+      if (request.method === "DELETE") return { status: 204 };
+      const url = new URL(request.url, "https://r2.example");
+      const token = url.searchParams.get("continuation-token");
+      const fields =
+        token === null
+          ? `<Contents><Key>${blob}</Key><Size>1024</Size></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>a+b/=</NextContinuationToken><KeyCount>1</KeyCount>`
+          : `<Contents><Key>datasets/${digest}/catalog.json</Key><Size>5</Size></Contents><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount>`;
+      return {
+        status: 200,
+        body: `<ListBucketResult><Name>dial-control</Name>${fields}</ListBucketResult>`,
+      };
+    });
+    try {
+      const store = r2(server.endpoint);
+      const catalog = controlKeys.dataset(digest, "catalog.json");
+      expect(await store.list()).toEqual([
+        { key: blob, bytes: 1024 },
+        { key: catalog, bytes: 5 },
+      ]);
+      await expect(store.delete(catalog)).rejects.toThrow(
+        "Unsupported deletion key",
+      );
+      await store.delete(blob);
+      expect(server.received.map(({ method, url }) => [method, url])).toEqual([
+        ["GET", "/dial-control?list-type=2"],
+        ["GET", "/dial-control?list-type=2&continuation-token=a%2Bb%2F%3D"],
+        ["DELETE", `/dial-control/${blob}`],
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("fails a truncated listing without a continuation token", async () => {
+    const server = await fakeR2(() => ({
+      status: 200,
+      body: "<ListBucketResult><Name>dial-control</Name><IsTruncated>true</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>",
+    }));
+    try {
+      await expect(r2(server.endpoint).list()).rejects.toThrow(
+        "Incomplete R2 listing",
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
   it("signs conditional writes, sends the payload digest and length, and maps 412 and 409", async () => {
     const statuses = [200, 412, 409, 200];
     const server = await fakeR2(() => ({

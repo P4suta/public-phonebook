@@ -179,7 +179,8 @@ The `collections/REPORT/` prefix holds `collection-report.json`, `contacts.jsonl
 The `blobs/sha256/DIGEST` and `datasets/MANIFEST/` prefixes hold the prepared database, archives, ready manifest, and catalog.
 
 `REPORT` is the digest of `collection-report.json`, and `dataset.json` names the base manifest, the base database, and the prepared manifest.
-The job writes the publication last, so a stored manifest means that every other object is present.
+The job writes the ready manifest after the bundle files.
+The [retention workflow](deployment.md#retire-unused-dataset-archives) can remove superseded bundle files while keeping the manifest and collection records.
 Storing the same collection again changes nothing.
 `artifacts.json` and the cached bytes are enough to rebuild the source cache and replay the collection offline.
 The store step prints the report digest and the manifest digest that a release names.
@@ -194,10 +195,8 @@ Change the pin only together with a reviewed base in `dial-control`.
 It takes every dataset in `data/sources/shipped-snapshots.json`.
 The file lists each dataset that a TestFlight or App Store build bundles by its ready manifest digest and snapshot.
 Each entry names the first app version that ships the dataset.
-It also takes the datasets of the 12 most recent verified production releases in the `dial-control` release records, counting each snapshot once.
-The cap of 12 applies only to those published datasets.
-A published dataset whose manifest lists no `directory.tsv.br` can't be a base, so the step logs it and skips it.
-For each base it fetches the ready manifest and `directory.tsv.br` by dataset digest, and no database.
+It adds the production dataset pinned on `main` and chooses one manifest per snapshot.
+For each base it fetches the ready manifest and `directory.tsv.br` by dataset digest.
 It requires each manifest to match its digest and snapshot, and each archive to match the manifest's size and digest.
 It writes only local files, so a base that it can't fetch or verify fails the job before the store step writes anything.
 Preparation keeps the rule that a delta's Brotli bytes stay at or below half of the complete archive, and it logs each base and the size of its delta.

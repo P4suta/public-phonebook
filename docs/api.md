@@ -47,6 +47,9 @@ The listing keeps the old entry until its clients have moved, and an identifier 
 The dataset listing names complete gzip-compressed JSONL, CSV, and vCard files and a Brotli-compressed native directory archive with byte lengths and SHA-256 hashes.
 Use each returned URL directly.
 The URL includes both the contact snapshot and the archive digest, so a changed representation gets a different immutable URL.
+The distribution bucket keeps all files for the current and preceding datasets, files in preparation, and the native archives used by shipped apps.
+When a file leaves the retention window, its fixed URL returns 404 at the origin.
+Refresh `GET /api/datasets` to find the current URL.
 Validate the downloaded byte length and SHA-256 before processing it.
 Downloads contain the complete directory.
 Every file URL answers a single `Range: bytes=` range with 206, `Content-Range`, and `Accept-Ranges: bytes`, so an interrupted download can resume.
@@ -111,7 +114,8 @@ The listing revalidates with its own strong ETag, like the dataset listing.
 The URL serves the exact Brotli bytes as `application/octet-stream` without `Content-Encoding`, with the immutable caching of the complete files.
 The file is `directory-delta-` followed by the base snapshot and `.tsv.br`.
 Preparation publishes a delta only when its Brotli bytes are at most half of the complete archive's.
-It starts deltas from every snapshot that a supported app version bundles and from the 12 most recently published snapshots, so the listing holds at most 24 of them.
+Preparation uses the snapshots bundled in shipped apps and the production dataset pinned on `main` as delta bases.
+Download the current complete `directory.tsv.br` when no entry matches both the local snapshot and archive digest.
 
 The decoded delta is UTF-8 text with LF line endings and no byte order mark, and its last line ends with LF.
 Line 1 is `public-phonebook-directory-delta`, a TAB, and the format version `1`.
