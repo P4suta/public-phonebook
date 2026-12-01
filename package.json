@@ -82,10 +82,10 @@
   },
   "overrides": {
     "@google-automations/git-file-utils": {
-      "minimatch": "11.0.5"
+      "minimatch": "11.0.7"
     },
     "@ts-morph/common": {
-      "minimatch": "11.0.5"
+      "minimatch": "11.0.7"
     }
   },
   "allowScripts": {
