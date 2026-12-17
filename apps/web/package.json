@@ -16,7 +16,7 @@
     "@tanstack/react-start": "1.169.4",
     "@vanilla-extract/css": "1.21.3",
     "drizzle-orm": "0.45.4",
-    "hono": "4.13.16",
+    "hono": "5.0.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "valibot": "1.5.0"
