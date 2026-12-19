@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends gcc=4:13.2.0-7ubuntu1 libc6-dev=2.39-0ubuntu8.9 shellcheck=0.9.0-1 jq=1.7.1-3ubuntu0.24.04.2 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=docker.io/jdxcode/mise:2026.11.2@sha256:39cd8aad519a3dbc860eceb64dfd8cb5efe4cdbb8ad741a6867b544b2787b79c /usr/local/bin/mise /usr/local/bin/mise
+COPY --from=docker.io/jdxcode/mise:2026.12.9@sha256:043011abd1cfdbcab5e657f625b3ec3867b694a0ebe15da9a140e80ab84b0f9c /usr/local/bin/mise /usr/local/bin/mise
 
 ENV MISE_DATA_DIR=/opt/mise \
     RUSTUP_HOME=/opt/rustup \
